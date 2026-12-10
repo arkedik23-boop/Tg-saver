@@ -35,6 +35,12 @@ SENT_DAYS = 30
 LIB_DIR = DATA_DIR / "mcp_files"        # библиотека файлов для отправки (презентации, прайсы)
 MAX_FILE = 49 * 1024 * 1024             # лимит Bot API на загрузку — 50 МБ
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+TOUR_DIR = Path(os.getenv("TOUR_DIR", "/opt/morgenshtern_bot"))   # бот тура @Morgenstern_am_bot
+TOUR_DB = TOUR_DIR / "data" / "crm.db"
+TOUR_FILES = TOUR_DIR / "presentation"
+TOUR_PREFIX = "тур/"
+TOUR_STATUS = {"new": "🆕 Новый", "talking": "💬 В диалоге", "waiting": "⏳ Ждёт оплаты",
+               "paid": "✅ Оплатил", "lost": "❌ Отказ"}
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 SECRET = os.environ["MCP_SECRET"]
 PORT = int(os.getenv("MCP_PORT", "8765"))
@@ -444,10 +450,13 @@ def _resolve_chat(chat_id: int, account: str | None):
 def list_library() -> str:
     """Файлы в библиотеке (презентации, прайсы и т.п.), которые можно отправить через send_file."""
     LIB_DIR.mkdir(parents=True, exist_ok=True)
-    files = sorted(p for p in LIB_DIR.iterdir() if p.is_file())
-    if not files:
-        return "Библиотека пуста. Добавь файл через save_to_library (нужна ссылка на файл)."
-    return "\n".join(f"- {p.name} ({p.stat().st_size / 1024 / 1024:.1f} МБ)" for p in files)
+    out = [f"- {p.name} ({p.stat().st_size / 1024 / 1024:.1f} МБ)"
+           for p in sorted(LIB_DIR.iterdir()) if p.is_file()]
+    if TOUR_FILES.is_dir():
+        out += [f"- {TOUR_PREFIX}{p.name} ({p.stat().st_size / 1024 / 1024:.1f} МБ) — из бота тура"
+                for p in sorted(TOUR_FILES.iterdir())
+                if p.is_file() and p.suffix.lower() in {".pdf", ".jpg", ".jpeg", ".png", ".webp"}]
+    return "\n".join(out) if out else "Библиотека пуста. Добавь файл через save_to_library."
 
 
 @mcp.tool(annotations=ToolAnnotations(
@@ -485,7 +494,10 @@ async def send_file(chat_id: int, library_file: str | None = None, file_url: str
     if c is None:
         return peer
     if library_file:
-        path = LIB_DIR / _safe_name(library_file)
+        if library_file.startswith(TOUR_PREFIX):
+            path = TOUR_FILES / Path(library_file[len(TOUR_PREFIX):]).name   # только сама папка, без ../
+        else:
+            path = LIB_DIR / _safe_name(library_file)
         if not path.is_file():
             return "Такого файла нет в библиотеке. Посмотри list_library."
         data, fname = path.read_bytes(), path.name
@@ -527,6 +539,155 @@ async def send_file(chat_id: int, library_file: str | None = None, file_url: str
         except Exception:  # noqa: BLE001
             pass
     return f"Файл {fname} отправлен {peer} (message_id {msg['message_id']})."
+
+
+
+# ---------- бот тура Моргенштерна: CRM и база знаний (только чтение) ----------
+def tour_db() -> sqlite3.Connection | None:
+    if not TOUR_DB.is_file():
+        return None
+    con = sqlite3.connect(f"file:{TOUR_DB}?mode=ro", uri=True, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.create_function("plower", 1, lambda t: (t or "").lower(), deterministic=True)
+    return con
+
+
+def _utc_to_local(s: str | None) -> str:
+    if not s:
+        return "—"
+    try:
+        return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc).astimezone(TZ).strftime("%d.%m %H:%M")
+    except ValueError:
+        return s
+
+
+def _client_line(r) -> str:
+    who = r["name"] or r["full_name"] or "?"
+    un = f" @{r['username']}" if r["username"] else ""
+    bits = [TOUR_STATUS.get(r["status"], r["status"]), f"{who}{un}", f"tg_id {r['tg_id']}"]
+    if r["phone"]:
+        bits.append(f"тел. {r['phone']}")
+    if r["people_count"]:
+        bits.append(f"{r['people_count']} чел.")
+    if r["manager_requested"]:
+        bits.append("просил менеджера")
+    if r["presentation_sent"]:
+        bits.append("презентацию получил")
+    bits.append(f"обновлён {_utc_to_local(r['updated_at'])}")
+    line = " | ".join(bits)
+    if r["comment"]:
+        line += f"\n    комментарий: {r['comment'][:300]}"
+    return line
+
+
+@mcp.tool()
+def tour_stats() -> str:
+    """Сводка по CRM бота тура Моргенштерна (@Morgenstern_am_bot): сколько клиентов в каждом статусе
+    и сколько необработанных заявок с сайта."""
+    con = tour_db()
+    if not con:
+        return "База бота тура не найдена на сервере."
+    with con:
+        rows = con.execute("SELECT status, COUNT(*) c FROM users GROUP BY status").fetchall()
+        sl = con.execute("SELECT COUNT(*), SUM(handled=0) FROM site_leads").fetchone()
+    out = [f"{TOUR_STATUS.get(r['status'], r['status'])}: {r['c']}" for r in rows]
+    out.append(f"Заявки с сайта: {sl[0]} всего, необработанных {sl[1] or 0}")
+    return "\n".join(out)
+
+
+@mcp.tool()
+def tour_clients(status: str | None = None, days: int = 30, limit: int = 50) -> str:
+    """Клиенты из CRM бота тура, свежие сверху. `status`: new | talking | waiting (ждёт оплаты) |
+    paid (оплатил) | lost (отказ); пусто — все. `days` — обновлённые за последние N дней."""
+    con = tour_db()
+    if not con:
+        return "База бота тура не найдена на сервере."
+    q = "SELECT * FROM users WHERE updated_at >= datetime('now', ?)"
+    args: list = [f"-{max(1, days)} days"]
+    if status:
+        q += " AND status=?"
+        args.append(status)
+    q += " ORDER BY updated_at DESC LIMIT ?"
+    args.append(min(limit, 200))
+    with con:
+        rows = con.execute(q, args).fetchall()
+    if not rows:
+        return "Никого не найдено."
+    return "\n".join(f"- {_client_line(r)}" for r in rows)
+
+
+@mcp.tool()
+def tour_site_leads(only_new: bool = True, limit: int = 50) -> str:
+    """Заявки с сайта тура (имя, телефон, Telegram, сколько человек, комментарий).
+    `only_new` — только необработанные."""
+    con = tour_db()
+    if not con:
+        return "База бота тура не найдена на сервере."
+    q = "SELECT * FROM site_leads" + (" WHERE handled=0" if only_new else "") + \
+        " ORDER BY id DESC LIMIT ?"
+    with con:
+        rows = con.execute(q, (min(limit, 200),)).fetchall()
+    if not rows:
+        return "Заявок нет."
+    out = []
+    for r in rows:
+        out.append(
+            f"- #{r['id']} {_utc_to_local(r['created_at'])} | {r['name'] or '?'} | тел. {r['phone'] or '—'} | "
+            f"tg {r['telegram'] or '—'} | {r['people_count'] or '?'} чел. | "
+            f"{'обработана' if r['handled'] else 'НОВАЯ'}"
+            + (f"\n    {r['comment'][:300]}" if r["comment"] else "")
+        )
+    return "\n".join(out)
+
+
+@mcp.tool()
+def tour_client(query: str, messages: int = 40) -> str:
+    """Карточка клиента бота тура: ищет по tg_id, @username, имени или телефону.
+    Показывает статус, контакты, заметки менеджера и последние `messages` сообщений его диалога с ботом."""
+    con = tour_db()
+    if not con:
+        return "База бота тура не найдена на сервере."
+    qq = query.strip().lstrip("@")
+    with con:
+        if qq.isdigit():
+            rows = con.execute("SELECT * FROM users WHERE tg_id=?", (int(qq),)).fetchall()
+        else:
+            like = f"%{qq.lower()}%"
+            rows = con.execute(
+                "SELECT * FROM users WHERE plower(username) LIKE ? OR plower(name) LIKE ? "
+                "OR plower(full_name) LIKE ? OR phone LIKE ? ORDER BY updated_at DESC LIMIT 5",
+                (like, like, like, f"%{qq}%"),
+            ).fetchall()
+        if not rows:
+            return "Клиент не найден."
+        out = []
+        for r in rows[:3]:
+            out.append("### " + _client_line(r))
+            for n in con.execute("SELECT text, created_at FROM notes WHERE tg_id=? ORDER BY id",
+                                 (r["tg_id"],)).fetchall():
+                out.append(f"  📝 [{_utc_to_local(n['created_at'])}] {n['text'][:500]}")
+            msgs = con.execute(
+                "SELECT role, content, created_at FROM messages WHERE tg_id=? ORDER BY id DESC LIMIT ?",
+                (r["tg_id"], min(messages, 200)),
+            ).fetchall()
+            role = {"user": "Клиент", "assistant": "Бот", "manager": "Менеджер"}
+            for m in reversed(msgs):
+                out.append(f"  [{_utc_to_local(m['created_at'])}] {role.get(m['role'], m['role'])}: "
+                           f"{(m['content'] or '')[:MAX_TEXT]}")
+        if len(rows) > 3:
+            out.append(f"...и ещё {len(rows) - 3} похожих, уточни запрос.")
+        return "\n".join(out)
+
+
+@mcp.tool()
+def tour_knowledge(part: str = "tour") -> str:
+    """База знаний бота тура: цены, тарифы, программа, отель, билеты, условия оплаты.
+    `part`: tour — общая база, vip — программа VIP. Сверяйся с ней, прежде чем отвечать клиентам."""
+    f = TOUR_DIR / ("knowledge_base_vip.md" if part == "vip" else "knowledge/tour_info.md")
+    if not f.is_file():
+        return "Файл базы знаний не найден на сервере."
+    return f.read_text(encoding="utf-8", errors="replace")[:60000]
 
 
 if __name__ == "__main__":
