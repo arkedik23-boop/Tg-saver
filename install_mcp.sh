@@ -17,7 +17,10 @@ cp "$ENV" "$ENV.bak.$(date +%s)"   # резервная копия настро�
 echo "== 2/4 Секретный ключ и доступ к аккаунтам"
 grep -q '^MCP_SECRET=' "$ENV" || echo "MCP_SECRET=$(openssl rand -hex 24)" >> "$ENV"
 grep -q '^MCP_PORT=' "$ENV" || echo "MCP_PORT=$PORT" >> "$ENV"
-if ! grep -q '^MCP_OWNER_IDS=' "$ENV"; then
+if [ -n "$MCP_OWNER_IDS_PRESET" ]; then
+  sed -i '/^MCP_OWNER_IDS=/d' "$ENV"
+  echo "MCP_OWNER_IDS=$MCP_OWNER_IDS_PRESET" >> "$ENV"
+elif ! grep -q '^MCP_OWNER_IDS=' "$ENV"; then
   ADMIN=$(grep '^ADMIN_ID=' "$ENV" | cut -d= -f2)
   echo "Подключённые к боту аккаунты:"
   python3 - <<'PY'
@@ -28,7 +31,8 @@ for oid, name in db.execute("SELECT owner_id, owner_name FROM connections"):
 PY
   echo "Какой аккаунт отдать Claude (читать и отвечать)? Впиши id РАБОЧЕГО аккаунта."
   read -rp "id рабочего аккаунта: " IDS </dev/tty || true
-  echo "MCP_OWNER_IDS=${IDS:-$ADMIN}" >> "$ENV"
+  [ -n "$IDS" ] || { echo "!! id не введён — ничего не открываю"; exit 1; }
+  echo "MCP_OWNER_IDS=$IDS" >> "$ENV"
 fi
 chmod 600 "$ENV"
 
@@ -59,9 +63,11 @@ if ss -ltnp | grep -E ':(80|443) ' | grep -vq caddy; then
   echo "!! Порт 80/443 уже занят другой программой:"; ss -ltnp | grep -E ':(80|443) '
   echo "!! Caddy не ставлю, напиши Claude — разберёмся."; exit 1
 fi
-command -v caddy >/dev/null || { apt-get update -y; apt-get install -y caddy; }
+command -v caddy >/dev/null || { apt-get update -y; DEBIAN_FRONTEND=noninteractive apt-get install -y caddy; }
 if ! grep -q "$DOMAIN" /etc/caddy/Caddyfile 2>/dev/null; then
-  if grep -q '^:80' /etc/caddy/Caddyfile 2>/dev/null; then : > /etc/caddy/Caddyfile; fi
+  if grep -q '^:80' /etc/caddy/Caddyfile 2>/dev/null; then
+    printf '{\n    email arkedus123@gmail.com\n}\n' > /etc/caddy/Caddyfile
+  fi
   cat >> /etc/caddy/Caddyfile <<EOF
 
 $DOMAIN {
