@@ -10,8 +10,10 @@ ENV="$APP/.env"
 PORT=8765
 
 echo "== 1/4 Отдельное окружение для моста (бот и его библиотеки НЕ трогаем)"
-[ -d venv_mcp ] || python3 -m venv venv_mcp
-venv_mcp/bin/pip install -q "mcp>=1.12,<2"
+# окружение каждый раз с нуля: так проверяются суммы ВСЕХ файлов, а не только новых
+rm -rf venv_mcp && python3 -m venv venv_mcp
+# точные версии + контрольные суммы: подменённый файл pip откажется ставить
+venv_mcp/bin/pip install -q --require-hashes -r requirements-mcp.txt
 cp "$ENV" "$ENV.bak.$(date +%s)"   # резервная копия настроек бота
 
 echo "== 2/4 Секретный ключ и доступ к аккаунтам"

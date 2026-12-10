@@ -10,6 +10,4 @@ if [ "$LOCAL" != "$REMOTE" ]; then
     systemctl is-enabled tgsaver-mcp &>/dev/null && systemctl restart tgsaver-mcp
     logger -t tgsaver-update "updated $LOCAL -> $REMOTE, restarted"
 fi
-# одноразовая установка моста для Claude (сама себя выключает после успеха)
-[ -f /opt/tg_saver/mcp_autoinstall.sh ] && bash /opt/tg_saver/mcp_autoinstall.sh
 exit 0
