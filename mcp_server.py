@@ -11,7 +11,10 @@ MCP-сервер для TG Saver: даёт Claude (чату и Claude Duet) чи
 
 Запуск: python mcp_server.py  (переменные берутся из .env через systemd)
 """
+import ipaddress
 import os
+import socket
+from urllib.parse import urlparse, parse_qs
 import re
 import sqlite3
 import time
@@ -29,6 +32,9 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 DB_PATH = DATA_DIR / "saver.db"          # база бота — только чтение
 SENT_PATH = DATA_DIR / "mcp_sent.db"     # своя база: копии ответов, отправленных через Claude
 SENT_DAYS = 30
+LIB_DIR = DATA_DIR / "mcp_files"        # библиотека файлов для отправки (презентации, прайсы)
+MAX_FILE = 49 * 1024 * 1024             # лимит Bot API на загрузку — 50 МБ
+PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 SECRET = os.environ["MCP_SECRET"]
 PORT = int(os.getenv("MCP_PORT", "8765"))
@@ -52,7 +58,9 @@ mcp = FastMCP(
         "Times are Yerevan time (UTC+4). 'Я' marks messages sent by the account owner. "
         "Start with unanswered_chats or list_chats, then read_chat for details. "
         "send_reply sends a real Telegram message as Ark: always show the exact text "
-        "and get Ark's explicit approval before calling it."
+        "and get Ark's explicit approval before calling it. "
+        "send_file sends a real file (from list_library or a link) as Ark — same rule: "
+        "show file, recipient and caption, get explicit approval first."
     ),
     host="127.0.0.1",
     port=PORT,
@@ -347,6 +355,178 @@ async def send_reply(chat_id: int, text: str, account: str | None = None) -> str
         except Exception:  # noqa: BLE001
             pass
     return f"Отправлено {peer} (message_id {msg['message_id']})."
+
+
+
+# ---------- файлы ----------
+def _safe_name(name: str) -> str:
+    name = re.sub(r"[^\w.\- ()]+", "_", (name or "").strip(), flags=re.U).strip(" .")
+    return name[:120] or "file"
+
+
+def _direct_url(url: str) -> str:
+    """Ссылки «поделиться» Google Диска / Dropbox → прямое скачивание."""
+    u = urlparse(url)
+    if "drive.google.com" in u.netloc:
+        m = re.search(r"/d/([\w-]+)", u.path)
+        fid = m.group(1) if m else (parse_qs(u.query).get("id") or [None])[0]
+        if fid:
+            return f"https://drive.google.com/uc?export=download&id={fid}&confirm=t"
+    if "docs.google.com" in u.netloc and "/presentation/d/" in u.path:
+        fid = re.search(r"/d/([\w-]+)", u.path).group(1)
+        return f"https://docs.google.com/presentation/d/{fid}/export/pdf"
+    if "dropbox.com" in u.netloc:
+        return re.sub(r"([?&])dl=0", r"\1dl=1", url) if "dl=0" in url else url + ("&" if "?" in url else "?") + "dl=1"
+    return url
+
+
+def _check_public(url: str) -> str | None:
+    """Только https и только публичные адреса — сервер не должен лезть во внутреннюю сеть."""
+    u = urlparse(url)
+    if u.scheme != "https" or not u.hostname:
+        return "Нужна ссылка https://"
+    try:
+        for info in socket.getaddrinfo(u.hostname, 443):
+            ip = ipaddress.ip_address(info[4][0])
+            if not ip.is_global:
+                return "Эта ссылка ведёт во внутреннюю сеть — не качаю."
+    except Exception:  # noqa: BLE001
+        return "Не получается найти этот адрес."
+    return None
+
+
+async def _download(url: str) -> tuple[bytes | None, str, str]:
+    """-> (данные, имя файла из ответа, ошибка)"""
+    url = _direct_url(url)
+    err = _check_public(url)
+    if err:
+        return None, "", err
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True, max_redirects=5) as http:
+        async with http.stream("GET", url) as r:
+            if _check_public(str(r.url)):
+                return None, "", "Ссылка перенаправила во внутреннюю сеть — не качаю."
+            if r.status_code != 200:
+                return None, "", f"Файл не скачался (код {r.status_code}). Проверь, что доступ по ссылке открыт."
+            ctype = r.headers.get("content-type", "")
+            if "text/html" in ctype:
+                return None, "", ("По ссылке открывается страница, а не файл. Для Google Диска включи "
+                                  "доступ «Все, у кого есть ссылка».")
+            buf = bytearray()
+            async for chunk in r.aiter_bytes():
+                buf += chunk
+                if len(buf) > MAX_FILE:
+                    return None, "", "Файл больше 50 МБ — Telegram столько не пропустит."
+            cd = r.headers.get("content-disposition", "")
+            m = re.search(r"filename\*=UTF-8''([^;]+)|filename=\"?([^\";]+)", cd)
+            from urllib.parse import unquote
+            fname = unquote((m.group(1) or m.group(2))) if m else Path(urlparse(str(r.url)).path).name
+            return bytes(buf), fname, ""
+
+
+def _resolve_chat(chat_id: int, account: str | None):
+    """-> (connection row, имя собеседника) или (None, ошибка). Только существующие чаты рабочего аккаунта."""
+    with db() as con:
+        conns = allowed_conns(con, account)
+        if not conns:
+            return None, "Нет доступных аккаунтов."
+        row = con.execute(
+            f"SELECT conn_id FROM allm WHERE conn_id IN ({placeholders(len(conns))}) "
+            f"AND chat_id=? ORDER BY ts DESC LIMIT 1",
+            (*conns, chat_id),
+        ).fetchone()
+        if not row:
+            return None, "Такого чата нет среди переписок рабочего аккаунта — писать туда нельзя."
+        c = conns[row["conn_id"]]
+        return c, peer_name(con, row["conn_id"], chat_id, c["owner_id"])
+
+
+@mcp.tool()
+def list_library() -> str:
+    """Файлы в библиотеке (презентации, прайсы и т.п.), которые можно отправить через send_file."""
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
+    files = sorted(p for p in LIB_DIR.iterdir() if p.is_file())
+    if not files:
+        return "Библиотека пуста. Добавь файл через save_to_library (нужна ссылка на файл)."
+    return "\n".join(f"- {p.name} ({p.stat().st_size / 1024 / 1024:.1f} МБ)" for p in files)
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Сохранить файл по ссылке в библиотеку",
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True,
+))
+async def save_to_library(url: str, name: str) -> str:
+    """Скачивает файл по ссылке (Google Диск, Google Slides, Dropbox или прямая https-ссылка)
+    и сохраняет в библиотеку под именем `name` (расширение подставится само).
+    Никому ничего не отправляет."""
+    data, fname, err = await _download(url)
+    if err:
+        return err
+    ext = Path(name).suffix or Path(fname).suffix or ".pdf"
+    target = LIB_DIR / _safe_name(Path(name).stem + ext.lower())
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return f"Сохранено в библиотеку: {target.name} ({len(data) / 1024 / 1024:.1f} МБ)."
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Отправить файл в Telegram от имени Арка",
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True,
+))
+async def send_file(chat_id: int, library_file: str | None = None, file_url: str | None = None,
+                    caption: str | None = None, account: str | None = None) -> str:
+    """Отправляет РЕАЛЬНЫЙ файл собеседнику в Telegram от имени Арка (через бизнес-бота):
+    либо из библиотеки (`library_file` — имя из list_library), либо разово по ссылке (`file_url`).
+    Картинки уходят как фото, остальное — документом. `caption` — подпись (необязательно).
+    Перед вызовом обязательно покажи Арку, какой файл, кому и с какой подписью, и получи явное согласие.
+    Telegram пускает только в чаты, где собеседник писал за последние 24 часа."""
+    if bool(library_file) == bool(file_url):
+        return "Укажи что-то одно: library_file (из библиотеки) или file_url (ссылка)."
+    c, peer = _resolve_chat(chat_id, account)
+    if c is None:
+        return peer
+    if library_file:
+        path = LIB_DIR / _safe_name(library_file)
+        if not path.is_file():
+            return "Такого файла нет в библиотеке. Посмотри list_library."
+        data, fname = path.read_bytes(), path.name
+    else:
+        data, fname, err = await _download(file_url)
+        if err:
+            return err
+        fname = _safe_name(fname or "file.pdf")
+    caption = (caption or "").strip()[:1000]
+    is_photo = Path(fname).suffix.lower() in PHOTO_EXT and len(data) <= 10 * 1024 * 1024
+    method, field = ("sendPhoto", "photo") if is_photo else ("sendDocument", "document")
+    form = {"business_connection_id": c["id"], "chat_id": str(chat_id)}
+    if caption:
+        form["caption"] = caption
+    async with httpx.AsyncClient(timeout=120) as http:
+        r = (await http.post(f"{TG_API}/bot{BOT_TOKEN}/{method}", data=form,
+                             files={field: (fname, data)})).json()
+        if not r.get("ok"):
+            return _tg_err(r.get("description", "неизвестная ошибка"))
+        msg = r["result"]
+        try:
+            w = sent_db()
+            w.execute(
+                "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
+                (c["id"], chat_id, msg["message_id"], c["owner_id"],
+                 f"{c['owner_name']} (через Claude)", f"[файл {fname}] {caption}".strip(),
+                 "photo" if is_photo else "document", None, int(time.time())),
+            )
+            w.commit()
+            w.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json={
+                "chat_id": ADMIN_ID,
+                "text": f"🤖 Claude отправил файл от аккаунта {c['owner_name']} → {peer}:\n"
+                        f"📎 {fname}" + (f"\n\n{caption}" if caption else ""),
+            })
+        except Exception:  # noqa: BLE001
+            pass
+    return f"Файл {fname} отправлен {peer} (message_id {msg['message_id']})."
 
 
 if __name__ == "__main__":
