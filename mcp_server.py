@@ -690,5 +690,42 @@ def tour_knowledge(part: str = "tour") -> str:
     return f.read_text(encoding="utf-8", errors="replace")[:60000]
 
 
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Изменить статус клиента в CRM бота тура",
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False,
+))
+def tour_set_status(tg_id: int, status: str, note: str | None = None) -> str:
+    """Меняет статус клиента в CRM бота тура (например, на paid — «Оплатил») и, если нужно,
+    добавляет заметку менеджера. `status`: new | talking | waiting | paid | lost.
+    Перед вызовом обязательно предложи Арку изменение (кто, со статуса на статус, почему)
+    и получи его явное согласие."""
+    if status not in TOUR_STATUS:
+        return "Неизвестный статус. Можно: " + ", ".join(f"{k} ({v})" for k, v in TOUR_STATUS.items())
+    if not TOUR_DB.is_file():
+        return "База бота тура не найдена на сервере."
+    con = sqlite3.connect(TOUR_DB, timeout=10)
+    try:
+        # в режиме WAL запись от другого пользователя может испортить боту доступ — тогда не пишем
+        if con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal":
+            return "База бота в режиме WAL — запись отключена ради безопасности бота. Напиши Claude."
+        row = con.execute("SELECT status, name, full_name, username FROM users WHERE tg_id=?",
+                          (tg_id,)).fetchone()
+        if not row:
+            return "Клиент с таким tg_id не найден в CRM."
+        old = row[0]
+        con.execute("UPDATE users SET status=?, updated_at=CURRENT_TIMESTAMP WHERE tg_id=?",
+                    (status, tg_id))
+        if note and note.strip():
+            con.execute("INSERT INTO notes(tg_id, text) VALUES(?, ?)",
+                        (tg_id, "[Claude] " + note.strip()[:1000]))
+        con.commit()
+    finally:
+        con.close()
+    who = row[1] or row[2] or (f"@{row[3]}" if row[3] else str(tg_id))
+    return (f"{who}: {TOUR_STATUS.get(old, old)} → {TOUR_STATUS[status]}"
+            + (" (+ заметка)" if note else "") + ".")
+
+
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
