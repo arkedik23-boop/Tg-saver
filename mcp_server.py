@@ -1,8 +1,10 @@
 """
-MCP-сервер для TG Saver: даёт Claude (чату и Claude Duet) ЧИТАТЬ переписки,
-которые @Antidelite_bot уже сохраняет в data/saver.db.
+MCP-сервер для TG Saver: даёт Claude (чату и Claude Duet) читать переписки,
+которые @Antidelite_bot сохраняет в data/saver.db, и отвечать в них.
 
-- Только чтение: база открывается в режиме read-only, писать в Telegram отсюда нельзя.
+- Читает базу в режиме read-only; пишет в неё только копию своих отправленных ответов.
+- Отвечать можно только в уже существующие чаты разрешённых аккаунтов (не холодные рассылки),
+  каждая отправка дублируется админу в чат с ботом.
 - Видны только аккаунты из MCP_OWNER_IDS (по умолчанию — только ADMIN_ID),
   чужие люди, подключившие бота, сюда не попадают.
 - Доступ по секретной ссылке: https://<домен>/<MCP_SECRET>/mcp
@@ -13,6 +15,9 @@ import os
 import re
 import sqlite3
 import time
+
+import httpx
+from mcp.types import ToolAnnotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -28,6 +33,8 @@ PORT = int(os.getenv("MCP_PORT", "8765"))
 OWNER_IDS = {
     int(x) for x in os.getenv("MCP_OWNER_IDS", str(ADMIN_ID)).replace(" ", "").split(",") if x
 }
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+TG_API = os.getenv("TG_API", "https://api.telegram.org")
 MAX_TEXT = 1500  # обрезаем гигантские простыни, чтобы не жечь лимиты
 
 MEDIA_RU = {
@@ -41,7 +48,9 @@ mcp = FastMCP(
         "Read-only access to Ark's private Telegram chats, saved by his business bot. "
         "Covers only private 1-on-1 chats of the connected accounts (no groups/channels). "
         "Times are Yerevan time (UTC+4). 'Я' marks messages sent by the account owner. "
-        "Start with unanswered_chats or list_chats, then read_chat for details."
+        "Start with unanswered_chats or list_chats, then read_chat for details. "
+        "send_reply sends a real Telegram message as Ark: always show the exact text "
+        "and get Ark's explicit approval before calling it."
     ),
     host="127.0.0.1",
     port=PORT,
@@ -251,6 +260,77 @@ def deleted_and_edited(hours: int = 24, account: str | None = None) -> str:
             text = re.sub(r"<[^>]+>", "", r["text"] or "").strip()[:MAX_TEXT]
             out.append(f"[{fmt_ts(r['ts'])}] {header}\n{text}".rstrip())
         return "\n\n".join(out)
+
+
+def _tg_err(desc: str) -> str:
+    d = desc.lower()
+    if "not enough rights" in d or "business" in d and "right" in d:
+        return ("Нет права отвечать: в Telegram → Настройки → Telegram для бизнеса → Чат-боты "
+                "→ @Antidelite_bot включи «Отвечать на сообщения». " + desc)
+    if "24 hours" in d or "too old" in d or "chat not found" in d:
+        return ("Telegram не даёт боту писать в этот чат: бизнес-бот может отвечать только там, "
+                "где собеседник писал за последние 24 часа. " + desc)
+    return "Telegram отказал: " + desc
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Отправить ответ в Telegram от имени Арка",
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True,
+))
+async def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = None,
+                     account: str | None = None) -> str:
+    """Отправляет РЕАЛЬНОЕ сообщение собеседнику в Telegram от имени Арка (через бизнес-бота).
+    Только в существующий чат (chat_id из list_chats/unanswered_chats) разрешённого аккаунта.
+    Перед вызовом обязательно покажи Арку точный текст и получи его явное согласие.
+    Telegram пускает только в чаты, где собеседник писал за последние 24 часа."""
+    text = (text or "").strip()
+    if not text:
+        return "Пустой текст — нечего отправлять."
+    if len(text) > 4000:
+        return "Слишком длинно (больше 4000 символов) — сократи."
+    with db() as con:
+        conns = allowed_conns(con, account)
+        if not conns:
+            return "Нет доступных аккаунтов."
+        row = con.execute(
+            f"SELECT conn_id FROM messages WHERE conn_id IN ({placeholders(len(conns))}) "
+            f"AND chat_id=? ORDER BY ts DESC LIMIT 1",
+            (*conns, chat_id),
+        ).fetchone()
+        if not row:
+            return "Такого чата нет среди переписок рабочего аккаунта — писать туда нельзя."
+        c = conns[row["conn_id"]]
+        peer = peer_name(con, row["conn_id"], chat_id, c["owner_id"])
+    payload = {"business_connection_id": c["id"], "chat_id": chat_id, "text": text}
+    if reply_to_message_id:
+        payload["reply_parameters"] = {"message_id": reply_to_message_id,
+                                       "allow_sending_without_reply": True}
+    async with httpx.AsyncClient(timeout=20) as http:
+        r = (await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json=payload)).json()
+        if not r.get("ok"):
+            return _tg_err(r.get("description", "неизвестная ошибка"))
+        msg = r["result"]
+        # копия в базу, чтобы unanswered_chats понимал, что ответ дан
+        try:
+            w = sqlite3.connect(DB_PATH, timeout=10)
+            w.execute(
+                "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
+                (c["id"], chat_id, msg["message_id"], c["owner_id"],
+                 f"{c['owner_name']} (через Claude)", text, None, None, int(time.time())),
+            )
+            w.commit()
+            w.close()
+        except Exception:  # noqa: BLE001
+            pass
+        # уведомление админу — чтобы ничего не уходило незаметно
+        try:
+            await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json={
+                "chat_id": ADMIN_ID,
+                "text": f"🤖 Claude ответил от аккаунта {c['owner_name']} → {peer}:\n\n{text}",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+    return f"Отправлено {peer} (message_id {msg['message_id']})."
 
 
 if __name__ == "__main__":

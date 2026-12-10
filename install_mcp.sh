@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Подключает переписки TG Saver к Claude (чат и Claude Duet) как коннектор.
+# Подключает переписки TG Saver к Claude (чат и Claude Duet) как коннектор: чтение + ответы.
 # Запускать от root на сервере, один раз:
 #   bash /opt/tg_saver/install_mcp.sh
 # В конце скрипт напечатает ссылку — её вставляешь в Claude: Настройки → Коннекторы → Добавить свой.
@@ -24,8 +24,8 @@ db = sqlite3.connect("data/saver.db")
 for oid, name in db.execute("SELECT owner_id, owner_name FROM connections"):
     print(f"   {oid}  {name}")
 PY
-  echo "Каких показывать Claude? Впиши id через запятую."
-  read -rp "Enter = только твой основной ($ADMIN): " IDS </dev/tty || true
+  echo "Какой аккаунт отдать Claude (читать и отвечать)? Впиши id РАБОЧЕГО аккаунта."
+  read -rp "id рабочего аккаунта: " IDS </dev/tty || true
   echo "MCP_OWNER_IDS=${IDS:-$ADMIN}" >> "$ENV"
 fi
 chmod 600 "$ENV"
