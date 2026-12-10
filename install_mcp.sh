@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Подключает переписки TG Saver к Claude (чат и Claude Duet) как коннектор.
+# Запускать от root на сервере, один раз:
+#   bash /opt/tg_saver/install_mcp.sh
+# В конце скрипт напечатает ссылку — её вставляешь в Claude: Настройки → Коннекторы → Добавить свой.
+set -e
+APP="$(cd "$(dirname "$0")" && pwd)"
+cd "$APP"
+ENV="$APP/.env"
+PORT=8765
+
+echo "== 1/4 Библиотека MCP"
+venv/bin/pip install -q "mcp>=1.12,<2"
+
+echo "== 2/4 Секретный ключ и доступ к аккаунтам"
+grep -q '^MCP_SECRET=' "$ENV" || echo "MCP_SECRET=$(openssl rand -hex 24)" >> "$ENV"
+grep -q '^MCP_PORT=' "$ENV" || echo "MCP_PORT=$PORT" >> "$ENV"
+if ! grep -q '^MCP_OWNER_IDS=' "$ENV"; then
+  ADMIN=$(grep '^ADMIN_ID=' "$ENV" | cut -d= -f2)
+  echo "Подключённые к боту аккаунты:"
+  venv/bin/python - <<'PY'
+import sqlite3
+db = sqlite3.connect("data/saver.db")
+for oid, name in db.execute("SELECT owner_id, owner_name FROM connections"):
+    print(f"   {oid}  {name}")
+PY
+  echo "Каких показывать Claude? Впиши id через запятую."
+  read -rp "Enter = только твой основной ($ADMIN): " IDS </dev/tty || true
+  echo "MCP_OWNER_IDS=${IDS:-$ADMIN}" >> "$ENV"
+fi
+chmod 600 "$ENV"
+
+echo "== 3/4 Сервис tgsaver-mcp"
+cat > /etc/systemd/system/tgsaver-mcp.service <<EOF
+[Unit]
+Description=TG Saver MCP (read-only доступ Claude к перепискам)
+After=network-online.target tgsaver.service
+
+[Service]
+WorkingDirectory=$APP
+EnvironmentFile=$ENV
+ExecStart=$APP/venv/bin/python mcp_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now tgsaver-mcp
+systemctl restart tgsaver-mcp
+
+echo "== 4/4 HTTPS (Caddy)"
+IP=$(curl -s4 https://api.ipify.org || hostname -I | awk '{print $1}')
+DOMAIN="${MCP_DOMAIN:-${IP//./-}.sslip.io}"
+if ss -ltnp | grep -E ':(80|443) ' | grep -vq caddy; then
+  echo "!! Порт 80/443 уже занят другой программой:"; ss -ltnp | grep -E ':(80|443) '
+  echo "!! Caddy не ставлю, напиши Claude — разберёмся."; exit 1
+fi
+command -v caddy >/dev/null || { apt-get update -y; apt-get install -y caddy; }
+if ! grep -q "$DOMAIN" /etc/caddy/Caddyfile 2>/dev/null; then
+  if grep -q '^:80' /etc/caddy/Caddyfile 2>/dev/null; then : > /etc/caddy/Caddyfile; fi
+  cat >> /etc/caddy/Caddyfile <<EOF
+
+$DOMAIN {
+    reverse_proxy 127.0.0.1:$PORT
+}
+EOF
+fi
+if command -v ufw >/dev/null && ufw status | grep -q active; then ufw allow 80/tcp; ufw allow 443/tcp; fi
+systemctl enable caddy >/dev/null 2>&1 || true
+systemctl reload caddy || systemctl restart caddy
+
+SECRET=$(grep '^MCP_SECRET=' "$ENV" | cut -d= -f2)
+URL="https://$DOMAIN/$SECRET/mcp"
+echo "Жду сертификат HTTPS..."
+for i in $(seq 1 30); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' || true)
+  [ "$code" = "200" ] && break; sleep 3
+done
+echo
+if [ "$code" = "200" ]; then echo "ГОТОВО. Работает."; else echo "!! Ответ $code — сертификат ещё не выдан или что-то не так. Пришли Claude вывод: journalctl -u caddy -n 30"; fi
+echo "Ссылка для Claude (никому не показывай, по ней читаются переписки):"
+echo
+echo "   $URL"
+echo

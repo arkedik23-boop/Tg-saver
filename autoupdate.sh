@@ -7,5 +7,6 @@ REMOTE=$(git rev-parse origin/main)
 if [ "$LOCAL" != "$REMOTE" ]; then
     git pull --quiet
     systemctl restart tgsaver
+    systemctl is-enabled tgsaver-mcp &>/dev/null && systemctl restart tgsaver-mcp
     logger -t tgsaver-update "updated $LOCAL -> $REMOTE, restarted"
 fi
