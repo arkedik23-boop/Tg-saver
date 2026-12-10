@@ -28,13 +28,17 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from userbot_bridge import Userbot
+
 TZ = timezone(timedelta(hours=4))  # Asia/Yerevan
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 DB_PATH = DATA_DIR / "saver.db"          # база бота — только чтение
-SENT_PATH = DATA_DIR / "mcp_sent.db"     # своя база: копии ответов, отправленных через Claude
+STATE_DIR = Path(os.getenv("MCP_STATE_DIR", str(DATA_DIR)))   # своё состояние моста (/var/lib/tgclaude)
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+SENT_PATH = STATE_DIR / "mcp_sent.db"     # своя база: копии ответов, отправленных через Claude
 SENT_DAYS = 30
-SETTINGS = DATA_DIR / "mcp_settings.json"   # настройки моста (копии в бот вкл/выкл)
-LIB_DIR = DATA_DIR / "mcp_files"        # библиотека файлов для отправки (презентации, прайсы)
+SETTINGS = STATE_DIR / "mcp_settings.json"   # настройки моста (копии в бот вкл/выкл)
+LIB_DIR = STATE_DIR / "mcp_files"        # библиотека файлов для отправки (презентации, прайсы)
 MAX_FILE = 49 * 1024 * 1024             # лимит Bot API на загрузку — 50 МБ
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 TOUR_DIR = Path(os.getenv("TOUR_DIR", "/opt/morgenshtern_bot"))   # бот тура @Morgenstern_am_bot
@@ -51,6 +55,7 @@ OWNER_IDS = {
 }
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 TG_API = os.getenv("TG_API", "https://api.telegram.org")
+UB = Userbot(STATE_DIR)   # юзербот рабочего аккаунта (если настроен — читает и пишет напрямую)
 MAX_TEXT = 1500  # обрезаем гигантские простыни, чтобы не жечь лимиты
 
 MEDIA_RU = {
@@ -146,6 +151,9 @@ def placeholders(n: int) -> str:
 @mcp.tool()
 def list_accounts() -> str:
     """Список подключённых Telegram-аккаунтов Арка, чьи переписки доступны."""
+    if UB.configured:
+        return ("Рабочий аккаунт подключён напрямую (юзербот): вся история, группы, расшифровка "
+                f"голосовых, ответы без ограничения 24 часа. id {UB.allowed_id}.")
     with db() as con:
         conns = allowed_conns(con)
         if not conns:
@@ -161,9 +169,12 @@ def list_accounts() -> str:
 
 
 @mcp.tool()
-def list_chats(hours: int = 24, account: str | None = None, limit: int = 30) -> str:
-    """Чаты с активностью за последние `hours` часов: собеседник, chat_id, число сообщений,
-    кто написал последним и превью последнего сообщения. `account` — фильтр по имени аккаунта."""
+async def list_chats(hours: int = 24, account: str | None = None, limit: int = 30,
+                     include_groups: bool = False) -> str:
+    """Чаты с активностью за последние `hours` часов: собеседник, chat_id, кто написал последним
+    и превью последнего сообщения. `include_groups` — показывать и группы/каналы."""
+    if UB.configured:
+        return await UB.list_chats(hours, limit, include_groups)
     since = int(time.time()) - max(1, hours) * 3600
     with db() as con:
         conns = allowed_conns(con, account)
@@ -193,9 +204,13 @@ def list_chats(hours: int = 24, account: str | None = None, limit: int = 30) -> 
 
 
 @mcp.tool()
-def unanswered_chats(hours: int = 24, account: str | None = None) -> str:
+async def unanswered_chats(hours: int = 24, account: str | None = None,
+                           include_groups: bool = False) -> str:
     """Чаты, где последнее сообщение от собеседника, а Арк ещё не ответил
-    (за последние `hours` часов). Главный инструмент для проверки, кому надо ответить."""
+    (за последние `hours` часов; для поиска забытых клиентов бери 168–720).
+    Голосовые показываются расшифрованными. Главный инструмент для проверки, кому надо ответить."""
+    if UB.configured:
+        return await UB.unanswered(hours, include_groups)
     since = int(time.time()) - max(1, hours) * 3600
     with db() as con:
         conns = allowed_conns(con, account)
@@ -232,9 +247,13 @@ def unanswered_chats(hours: int = 24, account: str | None = None) -> str:
 
 
 @mcp.tool()
-def read_chat(chat_id: int, hours: int = 48, limit: int = 80, account: str | None = None) -> str:
+async def read_chat(chat_id: int, hours: int = 48, limit: int = 80, account: str | None = None,
+                    transcribe_voice: bool = True) -> str:
     """Переписка с одним собеседником (chat_id из list_chats) за последние `hours` часов,
-    по порядку, не больше `limit` последних сообщений."""
+    по порядку, не больше `limit` последних сообщений. Голосовые и кружки расшифровываются
+    (Premium-расшифровка Telegram), если подключён юзербот."""
+    if UB.configured:
+        return await UB.read_chat(chat_id, hours, limit, transcribe_voice)
     since = int(time.time()) - max(1, hours) * 3600
     with db() as con:
         conns = allowed_conns(con, account)
@@ -252,8 +271,10 @@ def read_chat(chat_id: int, hours: int = 48, limit: int = 80, account: str | Non
 
 
 @mcp.tool()
-def search_messages(query: str, days: int = 30, limit: int = 40, account: str | None = None) -> str:
+async def search_messages(query: str, days: int = 30, limit: int = 40, account: str | None = None) -> str:
     """Поиск слова/фразы по всем доступным перепискам за последние `days` дней."""
+    if UB.configured:
+        return await UB.search(query, days, limit)
     since = int(time.time()) - max(1, days) * 86400
     with db() as con:
         conns = allowed_conns(con, account)
@@ -318,6 +339,17 @@ def copies_to_bot(enabled: bool) -> str:
     return "Копии в бот включены." if enabled else "Копии в бот выключены."
 
 
+async def _copy_to_admin(text: str) -> None:
+    if not _copies_on():
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20) as http:
+            await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage",
+                            json={"chat_id": ADMIN_ID, "text": text})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _tg_err(desc: str) -> str:
     d = desc.lower()
     if "not enough rights" in d or "business" in d and "right" in d:
@@ -334,15 +366,21 @@ def _tg_err(desc: str) -> str:
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True,
 ))
 async def send_reply(chat_id: int, text: str, account: str | None = None) -> str:
-    """Отправляет РЕАЛЬНОЕ сообщение собеседнику в Telegram от имени Арка (через бизнес-бота).
-    Только в существующий чат (chat_id из list_chats/unanswered_chats) разрешённого аккаунта.
+    """Отправляет РЕАЛЬНОЕ сообщение собеседнику в Telegram от имени Арка.
+    Только в существующий чат (chat_id из list_chats/unanswered_chats) рабочего аккаунта.
     Перед вызовом обязательно покажи Арку точный текст и получи его явное согласие.
-    Telegram пускает только в чаты, где собеседник писал за последние 24 часа."""
+    Через юзербот ограничения 24 часа нет; через бизнес-бота — только в течение суток."""
     text = (text or "").strip()
     if not text:
         return "Пустой текст — нечего отправлять."
     if len(text) > 4000:
         return "Слишком длинно (больше 4000 символов) — сократи."
+    if UB.configured:
+        peer, res = await UB.send_text(chat_id, text)
+        if not peer:
+            return res
+        await _copy_to_admin(f"🤖 Claude ответил → {peer}:\n\n{text}")
+        return f"Отправлено {peer} ({res})."
     with db() as con:
         conns = allowed_conns(con, account)
         if not conns:
@@ -514,9 +552,12 @@ async def send_file(chat_id: int, library_file: str | None = None, file_url: str
     Telegram пускает только в чаты, где собеседник писал за последние 24 часа."""
     if bool(library_file) == bool(file_url):
         return "Укажи что-то одно: library_file (из библиотеки) или file_url (ссылка)."
-    c, peer = _resolve_chat(chat_id, account)
-    if c is None:
-        return peer
+    if UB.configured:
+        c, peer = None, ""
+    else:
+        c, peer = _resolve_chat(chat_id, account)
+        if c is None:
+            return peer
     if library_file:
         if library_file.startswith(TOUR_PREFIX):
             path = TOUR_FILES / Path(library_file[len(TOUR_PREFIX):]).name   # только сама папка, без ../
@@ -532,6 +573,13 @@ async def send_file(chat_id: int, library_file: str | None = None, file_url: str
         fname = _safe_name(fname or "file.pdf")
     caption = (caption or "").strip()[:1000]
     is_photo = Path(fname).suffix.lower() in PHOTO_EXT and len(data) <= 10 * 1024 * 1024
+    if UB.configured:
+        peer, res = await UB.send_file(chat_id, data, fname, caption, is_photo)
+        if not peer:
+            return res
+        await _copy_to_admin(f"🤖 Claude отправил файл → {peer}:\n📎 {fname}"
+                             + (f"\n\n{caption}" if caption else ""))
+        return f"Файл {fname} отправлен {peer} ({res})."
     method, field = ("sendPhoto", "photo") if is_photo else ("sendDocument", "document")
     form = {"business_connection_id": c["id"], "chat_id": str(chat_id)}
     if caption:
