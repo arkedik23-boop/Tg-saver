@@ -26,7 +26,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 TZ = timezone(timedelta(hours=4))  # Asia/Yerevan
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
-DB_PATH = DATA_DIR / "saver.db"
+DB_PATH = DATA_DIR / "saver.db"          # база бота — только чтение
+SENT_PATH = DATA_DIR / "mcp_sent.db"     # своя база: копии ответов, отправленных через Claude
+SENT_DAYS = 30
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 SECRET = os.environ["MCP_SECRET"]
 PORT = int(os.getenv("MCP_PORT", "8765"))
@@ -62,9 +64,26 @@ mcp = FastMCP(
 )
 
 
+def sent_db() -> sqlite3.Connection:
+    con = sqlite3.connect(SENT_PATH, timeout=10)
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS messages(conn_id TEXT, chat_id INTEGER, msg_id INTEGER, "
+        "sender_id INTEGER, sender_name TEXT, text TEXT, media_type TEXT, file_path TEXT, "
+        "ts INTEGER, PRIMARY KEY(conn_id, chat_id, msg_id))"
+    )
+    return con
+
+
 def db() -> sqlite3.Connection:
+    """База бота открывается ТОЛЬКО на чтение; ответы Claude подмешиваются из своей базы."""
+    sent_db().close()
     con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
     con.row_factory = sqlite3.Row
+    con.execute("ATTACH DATABASE ? AS sent", (f"file:{SENT_PATH}?mode=ro",))
+    con.execute(
+        "CREATE TEMP VIEW allm AS SELECT * FROM main.messages "
+        "UNION ALL SELECT * FROM sent.messages"
+    )
     # LIKE в SQLite не понимает регистр кириллицы — ищем через питоновский lower()
     con.create_function("plower", 1, lambda t: (t or "").lower(), deterministic=True)
     return con
@@ -97,7 +116,7 @@ def fmt_msg(r, owner_id: int) -> str:
 
 def peer_name(con, conn_id: str, chat_id: int, owner_id: int) -> str:
     r = con.execute(
-        "SELECT sender_name FROM messages WHERE conn_id=? AND chat_id=? AND sender_id!=? "
+        "SELECT sender_name FROM allm WHERE conn_id=? AND chat_id=? AND sender_id!=? "
         "ORDER BY ts DESC LIMIT 1",
         (conn_id, chat_id, owner_id),
     ).fetchone()
@@ -118,7 +137,7 @@ def list_accounts() -> str:
         out = []
         for cid, r in conns.items():
             n, last = con.execute(
-                "SELECT COUNT(*), MAX(ts) FROM messages WHERE conn_id=?", (cid,)
+                "SELECT COUNT(*), MAX(ts) FROM allm WHERE conn_id=?", (cid,)
             ).fetchone()
             last_s = fmt_ts(last) if last else "—"
             out.append(f"- {r['owner_name']} (id {r['owner_id']}): {n} сообщ., последнее {last_s}")
@@ -135,7 +154,7 @@ def list_chats(hours: int = 24, account: str | None = None, limit: int = 30) -> 
         if not conns:
             return "Нет доступных аккаунтов."
         rows = con.execute(
-            f"SELECT conn_id, chat_id, COUNT(*) c, MAX(ts) t FROM messages "
+            f"SELECT conn_id, chat_id, COUNT(*) c, MAX(ts) t FROM allm "
             f"WHERE conn_id IN ({placeholders(len(conns))}) AND ts>=? "
             f"GROUP BY conn_id, chat_id ORDER BY t DESC LIMIT ?",
             (*conns, since, min(limit, 100)),
@@ -146,7 +165,7 @@ def list_chats(hours: int = 24, account: str | None = None, limit: int = 30) -> 
         for r in rows:
             c = conns[r["conn_id"]]
             last = con.execute(
-                "SELECT * FROM messages WHERE conn_id=? AND chat_id=? ORDER BY ts DESC, msg_id DESC LIMIT 1",
+                "SELECT * FROM allm WHERE conn_id=? AND chat_id=? ORDER BY ts DESC, msg_id DESC LIMIT 1",
                 (r["conn_id"], r["chat_id"]),
             ).fetchone()
             peer = peer_name(con, r["conn_id"], r["chat_id"], c["owner_id"])
@@ -167,7 +186,7 @@ def unanswered_chats(hours: int = 24, account: str | None = None) -> str:
         if not conns:
             return "Нет доступных аккаунтов."
         chats = con.execute(
-            f"SELECT conn_id, chat_id, MAX(ts) t FROM messages "
+            f"SELECT conn_id, chat_id, MAX(ts) t FROM allm "
             f"WHERE conn_id IN ({placeholders(len(conns))}) AND ts>=? "
             f"GROUP BY conn_id, chat_id ORDER BY t DESC",
             (*conns, since),
@@ -176,7 +195,7 @@ def unanswered_chats(hours: int = 24, account: str | None = None) -> str:
         for ch in chats:
             c = conns[ch["conn_id"]]
             tail = con.execute(
-                "SELECT * FROM messages WHERE conn_id=? AND chat_id=? ORDER BY ts DESC, msg_id DESC LIMIT 5",
+                "SELECT * FROM allm WHERE conn_id=? AND chat_id=? ORDER BY ts DESC, msg_id DESC LIMIT 5",
                 (ch["conn_id"], ch["chat_id"]),
             ).fetchall()
             if not tail or tail[0]["sender_id"] == c["owner_id"]:
@@ -204,7 +223,7 @@ def read_chat(chat_id: int, hours: int = 48, limit: int = 80, account: str | Non
     with db() as con:
         conns = allowed_conns(con, account)
         rows = con.execute(
-            f"SELECT * FROM messages WHERE conn_id IN ({placeholders(len(conns))}) "
+            f"SELECT * FROM allm WHERE conn_id IN ({placeholders(len(conns))}) "
             f"AND chat_id=? AND ts>=? ORDER BY ts DESC, msg_id DESC LIMIT ?",
             (*conns, chat_id, since, min(limit, 300)),
         ).fetchall() if conns else []
@@ -225,7 +244,7 @@ def search_messages(query: str, days: int = 30, limit: int = 40, account: str | 
         if not conns:
             return "Нет доступных аккаунтов."
         rows = con.execute(
-            f"SELECT * FROM messages WHERE conn_id IN ({placeholders(len(conns))}) "
+            f"SELECT * FROM allm WHERE conn_id IN ({placeholders(len(conns))}) "
             f"AND ts>=? AND plower(text) LIKE ? ORDER BY ts DESC LIMIT ?",
             (*conns, since, f"%{query.lower()}%", min(limit, 200)),
         ).fetchall()
@@ -277,8 +296,7 @@ def _tg_err(desc: str) -> str:
     title="Отправить ответ в Telegram от имени Арка",
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True,
 ))
-async def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = None,
-                     account: str | None = None) -> str:
+async def send_reply(chat_id: int, text: str, account: str | None = None) -> str:
     """Отправляет РЕАЛЬНОЕ сообщение собеседнику в Telegram от имени Арка (через бизнес-бота).
     Только в существующий чат (chat_id из list_chats/unanswered_chats) разрешённого аккаунта.
     Перед вызовом обязательно покажи Арку точный текст и получи его явное согласие.
@@ -293,7 +311,7 @@ async def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = 
         if not conns:
             return "Нет доступных аккаунтов."
         row = con.execute(
-            f"SELECT conn_id FROM messages WHERE conn_id IN ({placeholders(len(conns))}) "
+            f"SELECT conn_id FROM allm WHERE conn_id IN ({placeholders(len(conns))}) "
             f"AND chat_id=? ORDER BY ts DESC LIMIT 1",
             (*conns, chat_id),
         ).fetchone()
@@ -302,22 +320,20 @@ async def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = 
         c = conns[row["conn_id"]]
         peer = peer_name(con, row["conn_id"], chat_id, c["owner_id"])
     payload = {"business_connection_id": c["id"], "chat_id": chat_id, "text": text}
-    if reply_to_message_id:
-        payload["reply_parameters"] = {"message_id": reply_to_message_id,
-                                       "allow_sending_without_reply": True}
     async with httpx.AsyncClient(timeout=20) as http:
         r = (await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json=payload)).json()
         if not r.get("ok"):
             return _tg_err(r.get("description", "неизвестная ошибка"))
         msg = r["result"]
-        # копия в базу, чтобы unanswered_chats понимал, что ответ дан
+        # копия в СВОЮ базу (не в базу бота), чтобы unanswered_chats видел, что ответ дан
         try:
-            w = sqlite3.connect(DB_PATH, timeout=10)
+            w = sent_db()
             w.execute(
                 "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
                 (c["id"], chat_id, msg["message_id"], c["owner_id"],
                  f"{c['owner_name']} (через Claude)", text, None, None, int(time.time())),
             )
+            w.execute("DELETE FROM messages WHERE ts<?", (int(time.time()) - SENT_DAYS * 86400,))
             w.commit()
             w.close()
         except Exception:  # noqa: BLE001

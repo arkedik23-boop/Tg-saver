@@ -9,8 +9,10 @@ cd "$APP"
 ENV="$APP/.env"
 PORT=8765
 
-echo "== 1/4 Библиотека MCP"
-venv/bin/pip install -q "mcp>=1.12,<2"
+echo "== 1/4 Отдельное окружение для моста (бот и его библиотеки НЕ трогаем)"
+[ -d venv_mcp ] || python3 -m venv venv_mcp
+venv_mcp/bin/pip install -q "mcp>=1.12,<2"
+cp "$ENV" "$ENV.bak.$(date +%s)"   # резервная копия настроек бота
 
 echo "== 2/4 Секретный ключ и доступ к аккаунтам"
 grep -q '^MCP_SECRET=' "$ENV" || echo "MCP_SECRET=$(openssl rand -hex 24)" >> "$ENV"
@@ -18,9 +20,9 @@ grep -q '^MCP_PORT=' "$ENV" || echo "MCP_PORT=$PORT" >> "$ENV"
 if ! grep -q '^MCP_OWNER_IDS=' "$ENV"; then
   ADMIN=$(grep '^ADMIN_ID=' "$ENV" | cut -d= -f2)
   echo "Подключённые к боту аккаунты:"
-  venv/bin/python - <<'PY'
+  python3 - <<'PY'
 import sqlite3
-db = sqlite3.connect("data/saver.db")
+db = sqlite3.connect("file:data/saver.db?mode=ro", uri=True)
 for oid, name in db.execute("SELECT owner_id, owner_name FROM connections"):
     print(f"   {oid}  {name}")
 PY
@@ -39,7 +41,7 @@ After=network-online.target tgsaver.service
 [Service]
 WorkingDirectory=$APP
 EnvironmentFile=$ENV
-ExecStart=$APP/venv/bin/python mcp_server.py
+ExecStart=$APP/venv_mcp/bin/python mcp_server.py
 Restart=always
 RestartSec=5
 
@@ -81,6 +83,7 @@ for i in $(seq 1 30); do
   [ "$code" = "200" ] && break; sleep 3
 done
 echo
+echo "Основной бот tgsaver: $(systemctl is-active tgsaver)"
 if [ "$code" = "200" ]; then echo "ГОТОВО. Работает."; else echo "!! Ответ $code — сертификат ещё не выдан или что-то не так. Пришли Claude вывод: journalctl -u caddy -n 30"; fi
 echo "Ссылка для Claude (никому не показывай, по ней читаются переписки):"
 echo
