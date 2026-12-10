@@ -39,6 +39,9 @@ fi
 chmod 600 "$ENV"
 
 echo "== 3/4 Сервис tgsaver-mcp"
+if ss -ltn | grep -q ":$PORT " && ! systemctl is-active -q tgsaver-mcp; then
+  echo "!! Порт $PORT занят другой программой — ничего не ставлю, напиши Claude."; exit 1
+fi
 cat > /etc/systemd/system/tgsaver-mcp.service <<EOF
 [Unit]
 Description=TG Saver MCP (read-only доступ Claude к перепискам)
@@ -58,28 +61,23 @@ systemctl daemon-reload
 systemctl enable --now tgsaver-mcp
 systemctl restart tgsaver-mcp
 
-echo "== 4/4 HTTPS (Caddy)"
+echo "== 4/4 HTTPS (Caddy) — свой блок рядом с существующими, чужие НЕ трогаем"
 IP=$(curl -s4 https://api.ipify.org || hostname -I | awk '{print $1}')
-DOMAIN="${MCP_DOMAIN:-${IP//./-}.sslip.io}"
+DOMAIN="${MCP_DOMAIN:-tg.${IP//./-}.sslip.io}"
+CF=/etc/caddy/Caddyfile
 if ss -ltnp | grep -E ':(80|443) ' | grep -vq caddy; then
-  echo "!! Порт 80/443 уже занят другой программой:"; ss -ltnp | grep -E ':(80|443) '
-  echo "!! Caddy не ставлю, напиши Claude — разберёмся."; exit 1
+  echo "!! Порт 80/443 занят не Caddy:"; ss -ltnp | grep -E ':(80|443) '
+  echo "!! Caddy не трогаю, напиши Claude."; exit 1
 fi
 command -v caddy >/dev/null || { apt-get update -y; DEBIAN_FRONTEND=noninteractive apt-get install -y caddy; }
-if ! grep -q "$DOMAIN" /etc/caddy/Caddyfile 2>/dev/null; then
-  if grep -q '^:80' /etc/caddy/Caddyfile 2>/dev/null; then
-    printf '{\n    email arkedus123@gmail.com\n}\n' > /etc/caddy/Caddyfile
+if ! grep -q '# tgsaver-mcp-begin' "$CF" 2>/dev/null; then
+  BK="$CF.bak.$(date +%s)"; cp "$CF" "$BK" 2>/dev/null || : > "$BK"
+  printf '\n# tgsaver-mcp-begin\n%s {\n\treverse_proxy 127.0.0.1:%s\n}\n# tgsaver-mcp-end\n' "$DOMAIN" "$PORT" >> "$CF"
+  if ! caddy validate --config "$CF" --adapter caddyfile >/tmp/caddy-validate.log 2>&1; then
+    cp "$BK" "$CF"; echo "!! Конфиг не прошёл проверку — вернул как было:"; tail -5 /tmp/caddy-validate.log; exit 1
   fi
-  cat >> /etc/caddy/Caddyfile <<EOF
-
-$DOMAIN {
-    reverse_proxy 127.0.0.1:$PORT
-}
-EOF
+  systemctl reload caddy   # плавная перезагрузка, без обрыва MayFlowers
 fi
-if command -v ufw >/dev/null && ufw status | grep -q active; then ufw allow 80/tcp; ufw allow 443/tcp; fi
-systemctl enable caddy >/dev/null 2>&1 || true
-systemctl reload caddy || systemctl restart caddy
 
 SECRET=$(grep '^MCP_SECRET=' "$ENV" | cut -d= -f2)
 URL="https://$DOMAIN/$SECRET/mcp"
