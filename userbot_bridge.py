@@ -18,6 +18,7 @@ from pathlib import Path
 
 TZ = timezone(timedelta(hours=4))  # Ереван
 MAX_TEXT = 1500
+SERVICE_IDS = {777000, 42777}   # служебные чаты Telegram (коды входа) — мосту туда нельзя
 
 
 class Userbot:
@@ -129,6 +130,8 @@ class Userbot:
         return f"[{self._ts(m.date)}] {who}: {media} {text}".replace("  ", " ").rstrip()
 
     async def _entity(self, client, chat_id: int):
+        if chat_id in SERVICE_IDS:
+            raise PermissionError("служебный чат Telegram закрыт для моста")
         try:
             return await client.get_input_entity(chat_id)
         except Exception:  # noqa: BLE001
@@ -147,7 +150,8 @@ class Userbot:
                 break
             if not d.is_user and not include_groups:
                 continue
-            if d.is_user and (getattr(d.entity, "bot", False) or d.entity.id == self.me.id):
+            if d.is_user and (getattr(d.entity, "bot", False) or d.entity.id == self.me.id
+                              or d.entity.id in SERVICE_IDS):
                 continue
             last = await self._fmt(client, d.input_entity, d.message, transcribe=False)
             out.append(f"- {self._name(d.entity)} | chat_id {d.id} | непрочитано {d.unread_count} | "
@@ -168,7 +172,8 @@ class Userbot:
                 break
             if not d.is_user and not include_groups:
                 continue
-            if d.is_user and (getattr(d.entity, "bot", False) or d.entity.id == self.me.id):
+            if d.is_user and (getattr(d.entity, "bot", False) or d.entity.id == self.me.id
+                              or d.entity.id in SERVICE_IDS):
                 continue
             if d.message.out:
                 continue
@@ -186,7 +191,10 @@ class Userbot:
 
     async def read_chat(self, chat_id: int, hours: int, limit: int, transcribe: bool) -> str:
         client = await self.c()
-        peer = await self._entity(client, chat_id)
+        try:
+            peer = await self._entity(client, chat_id)
+        except PermissionError:
+            return "Этот чат закрыт для моста."
         since = datetime.now(timezone.utc) - timedelta(hours=max(1, hours))
         msgs = []
         async for m in client.iter_messages(peer, limit=min(limit, 400)):
@@ -206,6 +214,8 @@ class Userbot:
         async for m in client.iter_messages(None, search=query, limit=min(limit, 200)):
             if m.date < since:
                 break
+            if m.chat_id in SERVICE_IDS:
+                continue
             chat = await m.get_chat()
             out.append(f"{self._name(chat)} (chat_id {m.chat_id}): "
                        + await self._fmt(client, m.input_chat, m, transcribe=False))

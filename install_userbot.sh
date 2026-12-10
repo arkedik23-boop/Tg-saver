@@ -35,6 +35,9 @@ if [ -f "$TOUR/crm.db" ]; then
   G=$(stat -c %G "$TOUR/crm.db")
   usermod -aG "$G" "$U"
   chgrp "$G" "$TOUR" && chmod g+rwx,g+s "$TOUR" && chmod g+rw "$TOUR/crm.db"
+  # проход в папку бота без просмотра списка (.env бота остаётся 600) + база знаний и презентации
+  chmod 710 /opt/morgenshtern_bot
+  chmod 750 /opt/morgenshtern_bot/knowledge /opt/morgenshtern_bot/presentation 2>/dev/null || true
 fi
 
 echo "== 5/6 Сервис моста под $U с ограничениями"
@@ -46,10 +49,12 @@ After=network-online.target
 [Service]
 User=$U
 Group=$U
-WorkingDirectory=$APP
+# рабочая папка — своя: библиотека MCP читает ".env" из текущей папки, а .env бота закрыт
+WorkingDirectory=$ST
 EnvironmentFile=$APP/.env
 EnvironmentFile=$ST/userbot.env
-ExecStart=$APP/venv_mcp/bin/python mcp_server.py
+Environment=DATA_DIR=$APP/data
+ExecStart=$APP/venv_mcp/bin/python $APP/mcp_server.py
 Restart=always
 RestartSec=5
 UMask=0007
