@@ -12,6 +12,7 @@ MCP-сервер для TG Saver: даёт Claude (чату и Claude Duet) чи
 Запуск: python mcp_server.py  (переменные берутся из .env через systemd)
 """
 import ipaddress
+import json
 import os
 import socket
 from urllib.parse import urlparse, parse_qs
@@ -32,6 +33,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 DB_PATH = DATA_DIR / "saver.db"          # база бота — только чтение
 SENT_PATH = DATA_DIR / "mcp_sent.db"     # своя база: копии ответов, отправленных через Claude
 SENT_DAYS = 30
+SETTINGS = DATA_DIR / "mcp_settings.json"   # настройки моста (копии в бот вкл/выкл)
 LIB_DIR = DATA_DIR / "mcp_files"        # библиотека файлов для отправки (презентации, прайсы)
 MAX_FILE = 49 * 1024 * 1024             # лимит Bot API на загрузку — 50 МБ
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
@@ -295,6 +297,27 @@ def deleted_and_edited(hours: int = 24, account: str | None = None) -> str:
         return "\n\n".join(out)
 
 
+def _settings() -> dict:
+    try:
+        return json.loads(SETTINGS.read_text())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _copies_on() -> bool:
+    return bool(_settings().get("copies_to_bot", False))   # по умолчанию ВЫКЛ
+
+
+@mcp.tool()
+def copies_to_bot(enabled: bool) -> str:
+    """Включает/выключает копии «🤖 Claude ответил / отправил файл» в чат с @Antidelite_bot.
+    По умолчанию выключено — Арк сам видит отправленное в рабочем аккаунте."""
+    st = _settings()
+    st["copies_to_bot"] = bool(enabled)
+    SETTINGS.write_text(json.dumps(st))
+    return "Копии в бот включены." if enabled else "Копии в бот выключены."
+
+
 def _tg_err(desc: str) -> str:
     d = desc.lower()
     if "not enough rights" in d or "business" in d and "right" in d:
@@ -352,14 +375,15 @@ async def send_reply(chat_id: int, text: str, account: str | None = None) -> str
             w.close()
         except Exception:  # noqa: BLE001
             pass
-        # уведомление админу — чтобы ничего не уходило незаметно
-        try:
-            await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json={
-                "chat_id": ADMIN_ID,
-                "text": f"🤖 Claude ответил от аккаунта {c['owner_name']} → {peer}:\n\n{text}",
-            })
-        except Exception:  # noqa: BLE001
-            pass
+        # копия админу — только если включено (copies_to_bot)
+        if _copies_on():
+            try:
+                await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json={
+                    "chat_id": ADMIN_ID,
+                    "text": f"🤖 Claude ответил от аккаунта {c['owner_name']} → {peer}:\n\n{text}",
+                })
+            except Exception:  # noqa: BLE001
+                pass
     return f"Отправлено {peer} (message_id {msg['message_id']})."
 
 
@@ -530,14 +554,15 @@ async def send_file(chat_id: int, library_file: str | None = None, file_url: str
             w.close()
         except Exception:  # noqa: BLE001
             pass
-        try:
-            await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json={
-                "chat_id": ADMIN_ID,
-                "text": f"🤖 Claude отправил файл от аккаунта {c['owner_name']} → {peer}:\n"
-                        f"📎 {fname}" + (f"\n\n{caption}" if caption else ""),
-            })
-        except Exception:  # noqa: BLE001
-            pass
+        if _copies_on():
+            try:
+                await http.post(f"{TG_API}/bot{BOT_TOKEN}/sendMessage", json={
+                    "chat_id": ADMIN_ID,
+                    "text": f"🤖 Claude отправил файл от аккаунта {c['owner_name']} → {peer}:\n"
+                            f"📎 {fname}" + (f"\n\n{caption}" if caption else ""),
+                })
+            except Exception:  # noqa: BLE001
+                pass
     return f"Файл {fname} отправлен {peer} (message_id {msg['message_id']})."
 
 
